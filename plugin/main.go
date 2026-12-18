@@ -3,13 +3,26 @@
 
 // StealthLink Plugin for NekoBox for Android
 //
-// NekoBox передаёт конфигурацию через переменные окружения SIP003:
+// Поддерживаются два способа запуска:
 //
-//   SS_REMOTE_HOST      — адрес StealthLink сервера
-//   SS_REMOTE_PORT      — порт StealthLink сервера
-//   SS_LOCAL_HOST       — localhost (127.0.0.1)
-//   SS_LOCAL_PORT       — порт для SOCKS5 (NekoBox сам выбирает)
-//   SS_PLUGIN_OPTIONS   — доп. параметры в формате key=val;key2=val2
+// 1) Shadowsocks SIP003 — через переменные окружения:
+//
+//	SS_REMOTE_HOST      — адрес StealthLink сервера
+//	SS_REMOTE_PORT      — порт StealthLink сервера
+//	SS_LOCAL_HOST       — localhost (127.0.0.1)
+//	SS_LOCAL_PORT       — порт для SOCKS5 (NekoBox сам выбирает)
+//	SS_PLUGIN_OPTIONS   — доп. параметры в формате key=val;key2=val2
+//
+// 2) SagerNet JS API — через CLI-аргументы (см. buildAllConfig в
+// js/plugin_stealthlink/stealthlink.js, компилятор конфига отдаёт
+// nekoCommands вида "%exe% -server ... -psk ..."):
+//
+//	-server <host:port>  -psk <key>        -sni <hostname>
+//	-transport <tls|quic>                  -fingerprint <fp>
+//	-socks <host:port>    -path <path>     -insecure=true
+//	-no-padding=true      -no-stealth=true -log <path>  -sub <url>
+//
+// Явно переданные CLI-флаги выигрывают у env/SS_PLUGIN_OPTIONS.
 //
 // Поддерживаемые ключи в SS_PLUGIN_OPTIONS:
 //   psk=<key>            pre-shared key (обязательный)
@@ -26,7 +39,9 @@
 package main
 
 import (
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -95,26 +110,146 @@ func parsePluginOptions(opts string) map[string]string {
 	return result
 }
 
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
+// cliOptions — аргументы SagerNet JS-API запуска (nekoCommands).
+type cliOptions struct {
+	server      string
+	psk         string
+	sni         string
+	transport   string
+	secretPath  string
+	fingerprint string
+	socks       string
+	logPath     string
+	sub         string
+	insecure    bool
+	noPadding   bool
+	noStealth   bool
+}
+
+// parseCLIArgs парсит args (без argv[0]) и возвращает, какие флаги были явно заданы.
+func parseCLIArgs(args []string) (cliOptions, map[string]bool, error) {
+	var cli cliOptions
+	fs := flag.NewFlagSet("stealthlink", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&cli.server, "server", "", "server address host:port")
+	fs.StringVar(&cli.psk, "psk", "", "pre-shared key")
+	fs.StringVar(&cli.sni, "sni", "", "TLS SNI hostname")
+	fs.StringVar(&cli.transport, "transport", "", "tls|quic")
+	fs.StringVar(&cli.fingerprint, "fingerprint", "", "uTLS fingerprint")
+	fs.StringVar(&cli.socks, "socks", "", "local SOCKS5 address host:port")
+	fs.StringVar(&cli.secretPath, "path", "", "secret HTTP path")
+	fs.StringVar(&cli.logPath, "log", "", "log file path")
+	fs.StringVar(&cli.sub, "sub", "", "subscription URL (stealthlink://...)")
+	fs.BoolVar(&cli.insecure, "insecure", false, "skip TLS certificate verification")
+	fs.BoolVar(&cli.noPadding, "no-padding", false, "disable padding")
+	fs.BoolVar(&cli.noStealth, "no-stealth", false, "disable stealth features")
+	if err := fs.Parse(args); err != nil {
+		return cli, nil, err
+	}
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	return cli, set, nil
+}
+
+// buildClientConfig собирает конфиг клиента из env (SIP003), opts (SS_PLUGIN_OPTIONS)
+// и CLI-флагов. Явно заданные непустые CLI-значения выигрывают у env/opts.
+func buildClientConfig(getEnv func(string) string, opts map[string]string, cli cliOptions, cliSet map[string]bool) (transport.ClientConfig, error) {
+	get := func(key, fallback string) string {
+		if v := getEnv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	// pick: CLI (если задан и непуст) > opts > fallback.
+	pick := func(cliVal, cliName, optKey, fallback string) string {
+		v := opts[optKey]
+		if cliSet[cliName] && cliVal != "" {
+			v = cliVal
+		}
+		if v == "" {
+			v = fallback
+		}
 		return v
 	}
-	return fallback
+	pickBool := func(cliVal bool, cliName, optKey string) bool {
+		v, _ := strconv.ParseBool(opts[optKey])
+		if cliSet[cliName] {
+			v = cliVal
+		}
+		return v
+	}
+
+	subURL := pick(cli.sub, "sub", "sub", "")
+
+	var subscription *transport.SubscriptionConfig
+	if subURL != "" {
+		sub, err := transport.DecodeSubscriptionURL(subURL)
+		if err != nil {
+			return transport.ClientConfig{}, fmt.Errorf("[StealthLink] невалидный subscription URL: %w", err)
+		}
+		subscription = sub
+	}
+
+	// Адрес сервера: CLI -server > SS_REMOTE_HOST:SS_REMOTE_PORT.
+	serverAddr := ""
+	if cliSet["server"] && cli.server != "" {
+		serverAddr = cli.server
+	} else if remoteHost := getEnv("SS_REMOTE_HOST"); remoteHost != "" {
+		serverAddr = fmt.Sprintf("%s:%s", remoteHost, get("SS_REMOTE_PORT", "443"))
+	}
+	if subURL == "" && serverAddr == "" {
+		return transport.ClientConfig{}, fmt.Errorf("[StealthLink] SS_REMOTE_HOST не задан и sub=/-sub не указан")
+	}
+
+	// SOCKS5: CLI -socks > SS_LOCAL_HOST:SS_LOCAL_PORT.
+	socksAddr := fmt.Sprintf("%s:%s", get("SS_LOCAL_HOST", "127.0.0.1"), get("SS_LOCAL_PORT", "1080"))
+	if cliSet["socks"] && cli.socks != "" {
+		socksAddr = cli.socks
+	}
+
+	psk := pick(cli.psk, "psk", "psk", "")
+	if psk == "" && subURL == "" {
+		return transport.ClientConfig{}, fmt.Errorf("[StealthLink] psk= обязателен в SS_PLUGIN_OPTIONS или -psk (или использовать sub=)")
+	}
+
+	paddingCfg := transport.DefaultPaddingConfig()
+	if pickBool(cli.noPadding, "no-padding", "no-padding") {
+		paddingCfg.Enabled = false
+	}
+	stealthCfg := transport.DefaultStealthConfig()
+	if pickBool(cli.noStealth, "no-stealth", "no-stealth") {
+		stealthCfg.Enabled = false
+	}
+
+	return transport.ClientConfig{
+		ServerAddr:   serverAddr,
+		PSK:          psk,
+		SNI:          pick(cli.sni, "sni", "sni", ""),
+		Transport:    pick(cli.transport, "transport", "transport", "tls"),
+		SecretPath:   pick(cli.secretPath, "path", "path", "/api/v2/sync"),
+		SOCKSAddr:    socksAddr,
+		InsecureSkip: pickBool(cli.insecure, "insecure", "insecure"),
+		PaddingCfg:   paddingCfg,
+		StealthCfg:   stealthCfg,
+		Subscription: subscription,
+		Fingerprint:  pick(cli.fingerprint, "fingerprint", "fingerprint", "chrome"),
+	}, nil
 }
 
 func main() {
-	// === SIP003 переменные окружения ===
-	remoteHost := getEnv("SS_REMOTE_HOST", "")
-	remotePort := getEnv("SS_REMOTE_PORT", "443")
-	localHost  := getEnv("SS_LOCAL_HOST", "127.0.0.1")
-	localPort  := getEnv("SS_LOCAL_PORT", "1080")
-	pluginOpts := getEnv("SS_PLUGIN_OPTIONS", "")
+	cli, cliSet, err := parseCLIArgs(os.Args[1:])
+	if err != nil {
+		log.Fatalf("[StealthLink] невалидные аргументы: %v", err)
+	}
 
-	// Парсим дополнительные опции
-	opts := parsePluginOptions(pluginOpts)
+	opts := parsePluginOptions(os.Getenv("SS_PLUGIN_OPTIONS"))
 
 	// === Настройка логирования ===
-	if logPath := opts["log"]; logPath != "" {
+	logPath := opts["log"]
+	if cliSet["log"] && cli.logPath != "" {
+		logPath = cli.logPath
+	}
+	if logPath != "" {
 		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err == nil {
 			log.SetOutput(f)
@@ -124,96 +259,21 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("[StealthLink Plugin v0.1.0] Starting...")
 
-	// === Конфигурация ===
-
-	// Subscription URL — приоритет над remoteHost/remotePort
-	subURL := opts["sub"]
-
-	if subURL == "" && remoteHost == "" {
-		log.Fatal("[StealthLink] SS_REMOTE_HOST не задан и sub= не указан в SS_PLUGIN_OPTIONS")
-	}
-
-	// Адрес сервера
-	serverAddr := ""
-	if remoteHost != "" {
-		serverAddr = fmt.Sprintf("%s:%s", remoteHost, remotePort)
-	}
-
-	// SOCKS5 адрес (NekoBox говорит на каком порту слушать)
-	socksAddr := fmt.Sprintf("%s:%s", localHost, localPort)
-
-	// PSK
-	psk := opts["psk"]
-	if psk == "" && subURL == "" {
-		log.Fatal("[StealthLink] psk= обязателен в SS_PLUGIN_OPTIONS (или использовать sub=)")
-	}
-
-	// Остальные параметры
-	sni         := opts["sni"]
-	transportM  := opts["transport"]
-	if transportM == "" {
-		transportM = "tls"
-	}
-	secretPath  := opts["path"]
-	if secretPath == "" {
-		secretPath = "/api/v2/sync"
-	}
-	fingerprint := opts["fingerprint"]
-	if fingerprint == "" {
-		fingerprint = "chrome"
-	}
-
-	insecure, _ := strconv.ParseBool(opts["insecure"])
-	noPadding, _ := strconv.ParseBool(opts["no-padding"])
-	noStealth, _ := strconv.ParseBool(opts["no-stealth"])
-
-	// Подписка
-	var subscription *transport.SubscriptionConfig
-	if subURL != "" {
-		sub, err := transport.DecodeSubscriptionURL(subURL)
-		if err != nil {
-			log.Fatalf("[StealthLink] Невалидный subscription URL: %v", err)
-		}
-		subscription = sub
-		log.Printf("[StealthLink] Подписка: %s (%d серверов)", sub.Name, len(sub.Servers))
-	}
-
-	// Padding
-	paddingCfg := transport.DefaultPaddingConfig()
-	if noPadding {
-		paddingCfg.Enabled = false
-	}
-
-	// Stealth
-	stealthCfg := transport.DefaultStealthConfig()
-	if noStealth {
-		stealthCfg.Enabled = false
-	}
-
-	cfg := transport.ClientConfig{
-		ServerAddr:   serverAddr,
-		PSK:          psk,
-		SNI:          sni,
-		Transport:    transportM,
-		SecretPath:   secretPath,
-		SOCKSAddr:    socksAddr,
-		InsecureSkip: insecure,
-		PaddingCfg:   paddingCfg,
-		StealthCfg:   stealthCfg,
-		Subscription: subscription,
-		Fingerprint:  fingerprint,
+	cfg, err := buildClientConfig(os.Getenv, opts, cli, cliSet)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	client := transport.NewClient(cfg)
 
-	log.Printf("[StealthLink] Transport:  %s", transportM)
-	log.Printf("[StealthLink] SOCKS5:     %s", socksAddr)
-	log.Printf("[StealthLink] Fingerprint: %s", fingerprint)
-	if serverAddr != "" {
-		log.Printf("[StealthLink] Server:     %s", serverAddr)
+	log.Printf("[StealthLink] Transport:  %s", cfg.Transport)
+	log.Printf("[StealthLink] SOCKS5:     %s", cfg.SOCKSAddr)
+	log.Printf("[StealthLink] Fingerprint: %s", cfg.Fingerprint)
+	if cfg.ServerAddr != "" {
+		log.Printf("[StealthLink] Server:     %s", cfg.ServerAddr)
 	}
-	if subscription != nil {
-		log.Printf("[StealthLink] Servers:    %d (подписка)", len(subscription.Servers))
+	if cfg.Subscription != nil {
+		log.Printf("[StealthLink] Servers:    %d (подписка)", len(cfg.Subscription.Servers))
 	}
 
 	// Graceful shutdown по SIGTERM от NekoBox

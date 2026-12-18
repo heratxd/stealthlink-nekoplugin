@@ -13,8 +13,8 @@ StealthLink — censorship-resistant VPN протокол с TLS 1.3 / QUIC тр
 ```
 stealthlink-plugin/
 ├── plugin/               # Go-клиент (точка входа плагина)
-│   ├── main.go           # Адаптер для NekoBox CLI-аргументов
-│   └── go.mod            # Зависит от ../stealthlink/protocol
+│   ├── main.go           # Адаптер: SIP003 env + SagerNet JS CLI-флаги
+│   └── go.mod            # Зависит от ../protocol (vendored, replace)
 ├── app_stealthlink/      # Android APK модуль
 │   └── src/main/
 │       ├── AndroidManifest.xml       # Plugin manifest
@@ -27,17 +27,17 @@ stealthlink-plugin/
 ## Сборка
 
 ### Требования
-- Go 1.22+
-- Android SDK (для APK)
-- Java 17+ (для Gradle)
+- Go 1.25+ (см. `go.mod`)
+- JDK 17 (для Gradle; Kotlin 1.9.22 не работает на JDK 21+)
+- Android SDK platform-34 и build-tools 34.0.0 (для APK)
 
 ### Быстрый старт
 
+Ядро протокола уже vendored в `protocol/` — второй репозиторий клонировать не нужно.
+
 ```bash
-# Клонируй оба репозитория рядом
-git clone https://github.com/komarukomaru/stealthlink
-git clone https://github.com/heratxd/stealthlink-plugin
-cd stealthlink-plugin
+git clone https://github.com/heratxd/stealthlink-nekoplugin
+cd stealthlink-nekoplugin
 
 # Собрать всё (бинарники + APK)
 bash build.sh
@@ -51,11 +51,23 @@ bash build.sh --apk
 
 ### Результат
 
-APK появится в `app_stealthlink/build/outputs/apk/release/`.
+APK появится в `app_stealthlink/build/outputs/apk/release/` (universal, все ABI).
+Без кейстора release собирается debug-ключом — APK устанавливаемый, но для
+публикации нужен настоящий кейстор (KEYSTORE_PASS/ALIAS_NAME/ALIAS_PASS в
+`local.properties` или env).
 
-## Использование в NekoBox (через Shadowsocks Plugin)
+## Использование в NekoBox
 
-Поскольку StealthLink — это новый протокол, его интерфейс не встроен в NekoBox напрямую. Вместо этого плагин работает по официальному стандарту **Shadowsocks SIP003**.
+Поддерживаются оба пути запуска бинарника:
+
+1. **SagerNet JS API (нативный протокол)** — `stealthlink://` ссылка и UI-поля
+   (`serverAddress`, `psk`, `sni`, `transport`...). JS-компилятор конфига
+   (`js/plugin_stealthlink/stealthlink.js: buildAllConfig`) отдаёт
+   `nekoCommands` вида `%exe% -server host:port -psk ... -socks 127.0.0.1:<port>`,
+   их парсит CLI-парсер в `plugin/main.go`.
+2. **Shadowsocks SIP003** — через env `SS_REMOTE_HOST/SS_REMOTE_PORT/SS_LOCAL_*`
+   и `SS_PLUGIN_OPTIONS` (ключ=`значение через ;`). Ниже — этот способ,
+   прежняя инструкция сохранена.
 
 ### Способ 1. Быстрый импорт одной ссылкой из буфера (Рекомендуется) ⚡
 

@@ -95,11 +95,25 @@ fun Project.setupCommon() {
 }
 
 fun Project.setupRelease() {
-    val lp = requireLocalProperties() ?: return
+    val lp = requireLocalProperties()
 
-    val keystorePwd = lp.getProperty("KEYSTORE_PASS") ?: System.getenv("KEYSTORE_PASS") ?: return
-    val alias = lp.getProperty("ALIAS_NAME") ?: System.getenv("ALIAS_NAME") ?: return
-    val pwd = lp.getProperty("ALIAS_PASS") ?: System.getenv("ALIAS_PASS") ?: return
+    val keystorePwd = lp?.getProperty("KEYSTORE_PASS") ?: System.getenv("KEYSTORE_PASS")
+    val alias = lp?.getProperty("ALIAS_NAME") ?: System.getenv("ALIAS_NAME")
+    val pwd = lp?.getProperty("ALIAS_PASS") ?: System.getenv("ALIAS_PASS")
+
+    if (keystorePwd == null || alias == null || pwd == null) {
+        // Нет кейстора (CI без секретов): release собирается debug-ключом,
+        // чтобы APK был устанавливаемым. Без минификации — как debug-сборка.
+        android.apply {
+            buildTypes {
+                getByName("release") {
+                    signingConfig = signingConfigs.findByName("debug")
+                    isMinifyEnabled = false
+                }
+            }
+        }
+        return
+    }
 
     android.apply {
         signingConfigs {

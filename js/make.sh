@@ -5,7 +5,8 @@ set -e
 HTML=../app_$1/html
 SRC=./plugin_$1
 
-npx webpack --entry "$SRC"/main.js
+# Локальный webpack-cli (не npx-автозагрузка): нужен `npm install` один раз.
+./node_modules/.bin/webpack --entry "$SRC"/main.js
 
 rm -rf "$HTML"
 mkdir -p "$HTML"
