@@ -257,7 +257,7 @@ func main() {
 		}
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.Printf("[StealthLink Plugin v0.1.0] Starting...")
+	log.Printf("[StealthLink Plugin v0.2.0] Starting...")
 
 	cfg, err := buildClientConfig(os.Getenv, opts, cli, cliSet)
 	if err != nil {

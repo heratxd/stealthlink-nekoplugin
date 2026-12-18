@@ -38,7 +38,7 @@ export function nekoProtocol(protocolId) {
 }
 
 export function nekoAbout() {
-  return "StealthLink plugin v0.1.0\n" +
+  return "StealthLink plugin v0.2.0\n" +
     "uTLS fingerprinting support\n" +
     "TLS 1.3 / QUIC transport support\n" +
     "DPI circumvention and active probing protection\n" +
